@@ -11,9 +11,7 @@ import argparse
 import csv
 import json
 import math
-import random
 import time
-from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,54 +20,23 @@ import torch
 from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
+from asr_sampling import BalancedSampler, eligible_train_rows, prompt_disjoint_rows
 from whisper_long_asr import ROOT, MODEL, TRAIN_SECONDS, decode, features, key, metrics, read
 
 SOURCE = ROOT / "data/exports/torgo_asr_targets.csv"
 SPLITS = ROOT / "data/processed/torgo_long_asr_splits.csv"
 TARGETS = ROOT / "data/processed/torgo_long_scoring_targets.csv"
+FRESH_TEST = ROOT / "data/processed/torgo_fresh_multiword_test_40.csv"
 SEED = 2032
 STEPS = 900
 CHECKPOINTS = (300, 600, 900)
 
 
-class BalancedSampler:
-    def __init__(self, rows, seed):
-        self.rng = random.Random(seed)
-        self.groups = defaultdict(list)
-        self.cursors = {}
-        for row in rows:
-            self.groups[(row["condition"], float(row["duration_seconds"]) > 6, row["speaker"])].append(row)
-        for group in self.groups.values():
-            self.rng.shuffle(group)
-        self.speakers = {
-            (condition, is_long): sorted({speaker for c, length, speaker in self.groups
-                                          if c == condition and length == is_long})
-            for condition in ("dysarthric", "control") for is_long in (False, True)
-        }
-
-    def next(self):
-        condition = "dysarthric" if self.rng.random() < 0.75 else "control"
-        is_long = self.rng.random() < 0.30
-        speakers = self.speakers[(condition, is_long)]
-        if not speakers:
-            raise ValueError(f"No examples for {condition}, long={is_long}")
-        speaker = self.rng.choice(speakers)
-        group_key = condition, is_long, speaker
-        group = self.groups[group_key]
-        cursor = self.cursors.get(group_key, 0)
-        if cursor >= len(group):
-            self.rng.shuffle(group)
-            cursor = 0
-        self.cursors[group_key] = cursor + 1
-        return group[cursor]
-
-
-def load_rows(fold):
+def load_rows(fold, prompt_disjoint=False):
     all_targets = read(SOURCE)
     if len(all_targets) != 9104 or any(r["target_status"] != "project_prompt_target" for r in all_targets):
         raise ValueError("Expected the complete user-designated prompt-target export")
-    train = [r for r in all_targets if r[f"fold_{fold}_role"] == "train"
-             and not r["audio_review_flag"] and 0.3 <= float(r["duration_seconds"]) <= TRAIN_SECONDS]
+    train = eligible_train_rows(all_targets, fold, TRAIN_SECONDS)
     fixed = [r for r in read(SPLITS) if int(r["fold"]) == fold]
     validation = [r for r in fixed if r["role"] == "validation"]
     test = [r for r in fixed if r["role"] == "test"]
@@ -81,18 +48,27 @@ def load_rows(fold):
     targets = {key(r): r for r in read(TARGETS) if int(r["fold"]) == fold}
     if {key(r) for r in test} != set(targets):
         raise ValueError("Frozen test targets do not match test clips")
+    if prompt_disjoint:
+        # Fresh-test text is used only to exclude it; its audio is never opened.
+        held_out = ([r["working_target"] for r in validation]
+                    + [r["scoring_target"] for r in targets.values()]
+                    + [r["scoring_target"] for r in read(FRESH_TEST) if int(r["fold"]) == fold])
+        train = prompt_disjoint_rows(train, held_out)
     return train, validation, test, targets
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fold", type=int, choices=range(4), required=True)
+    parser.add_argument("--prompt-disjoint", action="store_true",
+                        help="Drop training clips whose text matches or nearly matches held-out text")
     args = parser.parse_args()
     fold = args.fold
-    output = ROOT / f"data/results/whisper_full_prompt_fold{fold}"
+    run = "prompt_disjoint" if args.prompt_disjoint else "full_prompt"
+    output = ROOT / f"data/results/whisper_{run}_fold{fold}"
     output.mkdir(parents=True, exist_ok=True)
     adapter_path = output / "adapter"
-    train, validation, test, targets = load_rows(fold)
+    train, validation, test, targets = load_rows(fold, args.prompt_disjoint)
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     torch.manual_seed(SEED + fold)
     sampler = BalancedSampler(train, SEED + fold)
@@ -100,6 +76,7 @@ def main():
     config = {"model": MODEL, "fold": fold, "seed": SEED + fold,
               "steps": STEPS, "checkpoints": CHECKPOINTS, "train_max_seconds": TRAIN_SECONDS,
               "train_pool_count": len(train), "validation_count": len(validation),
+              "prompt_disjoint": args.prompt_disjoint,
               "test_count": len(test), "sampling": "75% dysarthric, 30% >6 second, uniform speaker within stratum",
               "checkpoint_selection": "minimum mean teacher-forced validation loss; test unused",
               "learning_rate": "cosine 1e-4 to 1e-5", "target_file": str(SOURCE.relative_to(ROOT))}
@@ -166,7 +143,7 @@ def main():
         if device == "mps":
             torch.mps.empty_cache()
     else:
-        print(f"Using existing full-prompt adapter for fold {fold}", flush=True)
+        print(f"Using existing {run} adapter for fold {fold}", flush=True)
     base = WhisperForConditionalGeneration.from_pretrained(MODEL).to(device)
     adapted = PeftModel.from_pretrained(base, adapter_path).to(device)
     predictions_path = output / "test_predictions.csv"
@@ -176,17 +153,21 @@ def main():
             for field in ("reference_words", "substitutions", "deletions", "insertions"):
                 row[field] = int(row[field])
     else:
-        predictions = decode(adapted, processor, test, targets, "full_prompt_lora", device, predictions_path)
-    prior = read(ROOT / f"data/results/whisper_long_fold{fold}/after_lora_predictions.csv")
+        predictions = decode(adapted, processor, test, targets, f"{run}_lora", device, predictions_path)
+    # The disjoint run is compared with the otherwise identical overlapping run.
+    prior_name, prior_file = (("full_prompt_m1", f"whisper_full_prompt_fold{fold}/test_predictions.csv")
+                              if args.prompt_disjoint else
+                              ("prior_m1", f"whisper_long_fold{fold}/after_lora_predictions.csv"))
+    prior = read(ROOT / "data/results" / prior_file)
     if {key(r) for r in predictions} != {key(r) for r in prior}:
         raise ValueError("New and previous model test clips differ")
     for row in prior:
         for field in ("reference_words", "substitutions", "deletions", "insertions"):
             row[field] = int(row[field])
     summary = {"fold": fold, "train_pool_count": len(train), "validation_count": len(validation),
-               "test_count": len(test), "prior_m1": metrics(prior), "full_prompt_m1": metrics(predictions),
-               "by_speaker": {speaker: {"prior_m1": metrics([r for r in prior if r["speaker"] == speaker]),
-                                       "full_prompt_m1": metrics([r for r in predictions if r["speaker"] == speaker])}
+               "test_count": len(test), prior_name: metrics(prior), f"{run}_m1": metrics(predictions),
+               "by_speaker": {speaker: {prior_name: metrics([r for r in prior if r["speaker"] == speaker]),
+                                       f"{run}_m1": metrics([r for r in predictions if r["speaker"] == speaker])}
                               for speaker in sorted({r["speaker"] for r in test})}}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)

@@ -20,6 +20,7 @@ The original TORGO and MOCHA-TIMIT archives, extracted audio and EMA, generated 
 
 ## Current findings
 
+- **Read the WER figures below with this caveat (December 2026 audit):** 181 of the 187 long test clips and 39 of the 40 fresh clips use sentences also present in the training pool, so they test new speakers, not new wording. Against zero-shot, LoRA lowers long-clip WER from 68.2% to 39.8%, but only from 41.4% to 39.2% when each clip's errors are capped at its reference length; that interval includes zero. Most of the gain is fewer repetition loops. See `reports/prompt_overlap_audit_and_research_plan.md`.
 - TORGO: 9,104 recordings with usable written prompts designated by the user as project ASR targets; 6,267 head-audio/EMA pairs pass format and duration checks. The target CSV is `data/exports/torgo_asr_targets.csv`.
 - MOCHA-TIMIT: 919 decoded audio/EMA pairs for the two primary speakers.
 - Speaker-held-out TORGO AAI: per-recording acoustic normalization raised dysarthric mean channel Pearson *r* from 0.198 to 0.213. MOCHA pretraining and a tested temporal model did not add a useful gain. See `reports/aai_improvement_round2.md`.
@@ -37,6 +38,15 @@ The page captures one prompt at a time, saves a 16 kHz mono WAV, downloads the l
 `.venv/bin/python scripts/evaluate_recorded_commands.py` produces clip-level and speaker-level reports for saved recordings; add `--session S2` once a separate evaluation session exists. See `data/results/new_recordings/` for the latest run. The evaluator reports `awaiting_recordings` only when the selected manifest or session has no clips.
 
 **Project status:** the research data, target exports, baseline and adaptation experiments, local recorder, and simulated assistant flow are implemented. The proposal's WER and AAI accuracy targets remain unmet; real dysarthric-command accuracy, entity accuracy, task success, and full end-to-end latency cannot be established until consenting participant recordings and permitted real integrations are available.
+
+## Run the checks
+
+These need only Python and NumPy, not the corpus or model weights.
+
+```bash
+python -m unittest discover -s tests
+python scripts/audit_prompt_overlap.py
+```
 
 ## Main locations
 
