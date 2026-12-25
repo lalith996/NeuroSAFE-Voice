@@ -7,9 +7,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import random
 import time
-from collections import defaultdict
 from functools import lru_cache
 
 import numpy as np
@@ -17,6 +15,7 @@ import torch
 from peft import PeftModel
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
+from asr_sampling import MultiwordSampler
 from whisper_baseline import edit_counts, normalize
 from whisper_full_prompt_training import load_rows
 from whisper_long_asr import ROOT, MODEL, TRAIN_SECONDS, features, key
@@ -24,37 +23,6 @@ from whisper_long_asr import ROOT, MODEL, TRAIN_SECONDS, features, key
 STEPS = 600
 CHECKPOINTS = (300, 600)
 SEED = 2041
-
-
-class MultiwordSampler:
-    def __init__(self, rows, seed):
-        self.rng = random.Random(seed)
-        self.groups = defaultdict(list)
-        self.cursor = {}
-        for row in rows:
-            self.groups[(row["condition"], len(normalize(row["target_text"])) >= 4,
-                         row["speaker"])].append(row)
-        for group in self.groups.values():
-            self.rng.shuffle(group)
-        self.speakers = {(condition, multiword): sorted({speaker for c, m, speaker in self.groups
-                                                        if c == condition and m == multiword})
-                         for condition in ("dysarthric", "control") for multiword in (False, True)}
-
-    def next(self):
-        condition = "dysarthric" if self.rng.random() < 0.75 else "control"
-        multiword = self.rng.random() < 0.60
-        speakers = self.speakers[(condition, multiword)]
-        if not speakers:
-            raise ValueError(f"No {condition} multiword={multiword} samples")
-        speaker = self.rng.choice(speakers)
-        group_key = condition, multiword, speaker
-        group = self.groups[group_key]
-        cursor = self.cursor.get(group_key, 0)
-        if cursor == len(group):
-            self.rng.shuffle(group)
-            cursor = 0
-        self.cursor[group_key] = cursor + 1
-        return group[cursor]
 
 
 def validation_scores(model, val_inputs, device):

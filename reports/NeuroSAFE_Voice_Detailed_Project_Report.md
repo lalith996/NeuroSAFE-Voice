@@ -12,6 +12,8 @@
 
 ## Executive summary
 
+> **Added 26 December 2026:** a later audit found that nearly all test sentences also occur in the training pool, and that most of the LoRA gain over zero-shot comes from fewer repetition loops. Read the WER results with [the audit](prompt_overlap_audit_and_research_plan.md). The PDF version predates this note.
+
 NeuroSAFE-Voice aims to turn dysarthric speech into reliable, understandable, and safely confirmed digital actions. The proposal combines a dysarthria-adapted automatic speech recognizer (ASR), inferred articulatory features, personal context, structured intent extraction, and action safeguards. Phase 1 has implemented the data preparation and evaluation infrastructure, several acoustic-to-articulatory inversion (AAI) and ASR experiments, a local command recorder, and a simulated intent/action flow. It has **not** completed the proposed end-user voice assistant or met its numerical acceptance targets.
 
 The working datasets are TORGO and MOCHA-TIMIT. TORGO provides the dysarthric ASR evaluation and the dysarthric/control audio plus electromagnetic articulography (EMA) pairs for AAI. MOCHA-TIMIT supplies typical-speech audio/EMA pairs for an AAI reference and transfer experiments. UA-Speech was proposed for a later phase and was not used in the reported training or evaluation.
